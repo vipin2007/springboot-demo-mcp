@@ -5,10 +5,13 @@ description = "MCP server wrapping the deployed springboot-demo-api service on R
 requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.27.0",
-    "mcp>=1.0.0",
+    "mcp>=1.0.0,<2",
 ]
 
 [project.optional-dependencies]
 gemini = [
     "google-genai>=1.0.0",
 ]
+
+[tool.setuptools]
+py-modules = ["server", "gemini_mcp_client"]
