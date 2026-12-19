@@ -1,11 +1,47 @@
 import os
 import httpx
+from starlette.requests import Request
+from starlette.responses import JSONResponse
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 BASE_URL = os.getenv("DEMO_API_URL", "https://springboot-demo-api.onrender.com").rstrip("/")
 TIMEOUT = httpx.Timeout(connect=10.0, read=60.0, write=15.0, pool=10.0)
+HOST = os.getenv("HOST", "0.0.0.0")
+PORT = int(os.getenv("PORT", "8000"))
 
-mcp = FastMCP("springboot-demo-api")
+# Configure allowed hosts so Render's *.onrender.com Host header is accepted
+_render_host = os.getenv("RENDER_EXTERNAL_HOSTNAME")
+if _render_host:
+    _transport_security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=["127.0.0.1:*", "localhost:*", _render_host, f"{_render_host}:*"],
+    )
+else:
+    _transport_security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=False,
+    )
+
+mcp = FastMCP(
+    "springboot-demo-api",
+    host=HOST,
+    port=PORT,
+    stateless_http=True,
+    json_response=True,
+    transport_security=_transport_security,
+)
+
+
+@mcp.custom_route("/health", methods=["GET"])
+async def health_check(request: Request) -> JSONResponse:
+    """Health check endpoint for Render."""
+    return JSONResponse(
+        {
+            "status": "ok",
+            "service": "springboot-demo-mcp",
+            "upstream": BASE_URL,
+        }
+    )
 
 
 async def _request(method: str, path: str, json_body: dict | None = None, params: dict | None = None):
@@ -53,4 +89,7 @@ async def delete_item(item_id: int, confirm_delete: bool = False) -> dict:
 
 
 if __name__ == "__main__":
-    mcp.run(transport="stdio")
+    # Auto-select Streamable HTTP on Render (or when PORT is set); keep stdio for local CLI use
+    default_transport = "streamable-http" if (os.getenv("RENDER") or os.getenv("PORT")) else "stdio"
+    transport = os.getenv("MCP_TRANSPORT", default_transport)
+    mcp.run(transport=transport)
