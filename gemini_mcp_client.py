@@ -15,79 +15,94 @@ DEFAULT_MODEL = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")
 DEFAULT_API_URL = os.getenv("DEMO_API_URL", "https://springboot-demo-api.onrender.com")
 
 
-def _build_declarations(tools) -> list[types.FunctionDeclaration]:
+def build_gemini_function_declarations(mcp_tools) -> list[types.FunctionDeclaration]:
     """Convert MCP tool definitions into Gemini FunctionDeclaration schemas."""
-    declarations: list[types.FunctionDeclaration] = []
-    for tool in tools:
+    function_declarations: list[types.FunctionDeclaration] = []
+    for tool in mcp_tools:
         # Fallback to an empty object schema if a tool defines no input parameters
-        schema = tool.inputSchema or {"type": "object", "properties": {}}
-        declarations.append(
+        input_schema = tool.inputSchema or {"type": "object", "properties": {}}
+        function_declarations.append(
             types.FunctionDeclaration(
                 name=tool.name,
                 description=tool.description or "",
-                parameters_json_schema=schema,
+                parameters_json_schema=input_schema,
             )
         )
-    return declarations
+    return function_declarations
 
 
-def _parse_tool_result(result) -> dict | list | str:
+def parse_mcp_tool_result(tool_result) -> dict | list | str:
     """Extract text content from an MCP CallToolResult and parse it as JSON if possible."""
-    texts = [
+    text_items = [
         item.text
-        for item in (result.content or [])
+        for item in (tool_result.content or [])
         if getattr(item, "type", None) == "text" and getattr(item, "text", None) is not None
     ]
-    joined = "\n".join(texts)
+    combined_text = "\n".join(text_items)
 
     # Surface the error flag directly if no text content was returned
-    if not joined:
-        return {"isError": result.isError}
+    if not combined_text:
+        return {"isError": tool_result.isError}
 
     # Parse JSON so Gemini receives structured data; fallback to raw text
     try:
-        parsed = json.loads(joined)
+        parsed_output = json.loads(combined_text)
     except json.JSONDecodeError:
-        parsed = joined
+        parsed_output = combined_text
 
-    if result.isError:
-        return {"error": parsed}
-    return parsed
+    if tool_result.isError:
+        return {"error": parsed_output}
+    return parsed_output
 
 
-def _prompt_human_gate(tool_name: str, args: dict) -> bool:
+def prompt_human_approval_gate(tool_name: str, tool_arguments: dict) -> bool:
     """Prompt the user in the CLI before allowing a mutating tool call to execute."""
     print(f"\n[HUMAN GATE] Gemini requested mutation tool: {tool_name}")
-    print(f"Arguments: {json.dumps(args, indent=2)}")
-    answer = input("Approve execution? [y/N]: ").strip().lower()
-    return answer in {"y", "yes"}
+    print(f"Arguments: {json.dumps(tool_arguments, indent=2)}")
+    user_confirmation = input("Approve execution? [y/N]: ").strip().lower()
+    return user_confirmation in {"y", "yes"}
 
 
 async def run_agent(
-    prompt: str,
-    server_script: str,
-    model: str,
-    api_url: str,
+    user_prompt: str,
+    mcp_server_script_path: str,
+    gemini_model_name: str,
+    backend_api_base_url: str,
     auto_approve_mutations: bool = False,
-    max_turns: int = 8,
+    max_conversation_turns: int = 8,
 ) -> str:
     """Run the Gemini tool-calling loop against the local MCP server over stdio."""
-    api_key = os.getenv("GEMINI_API_KEY")
-    if not api_key:
+    # 1. Validate that the Gemini API key is available before starting
+    gemini_api_key = os.getenv("GEMINI_API_KEY")
+    if not gemini_api_key:
         raise RuntimeError("Missing GEMINI_API_KEY environment variable.")
 
-    python_exe = sys.executable
-    env = {**os.environ, "DEMO_API_URL": api_url}
-    server_params = StdioServerParameters(command=python_exe, args=[server_script], env=env)
-    genai_client = genai.Client(api_key=api_key)
+    # 2. Prepare parameters to spawn the local MCP server as a Python subprocess over stdio
+    python_executable_path = sys.executable
+    server_environment_variables = {**os.environ, "DEMO_API_URL": backend_api_base_url}
+    mcp_server_parameters = StdioServerParameters(
+        command=python_executable_path,
+        args=[mcp_server_script_path],
+        env=server_environment_variables,
+    )
+    gemini_client = genai.Client(api_key=gemini_api_key)
 
-    async with AsyncExitStack() as stack:
-        read_stream, write_stream = await stack.enter_async_context(stdio_client(server_params))
-        session = await stack.enter_async_context(ClientSession(read_stream, write_stream))
-        await session.initialize()
-        tools_resp = await session.list_tools()
-        declarations = _build_declarations(tools_resp.tools)
-        config = types.GenerateContentConfig(
+    # 3. Safely open and automatically close both the stdio streams and MCP session
+    async with AsyncExitStack() as async_exit_stack:
+        read_stream, write_stream = await async_exit_stack.enter_async_context(
+            stdio_client(mcp_server_parameters)
+        )
+        mcp_session = await async_exit_stack.enter_async_context(
+            ClientSession(read_stream, write_stream)
+        )
+
+        # Complete the MCP handshake and discover all tools exposed by the server
+        await mcp_session.initialize()
+        tools_list_response = await mcp_session.list_tools()
+        gemini_function_declarations = build_gemini_function_declarations(tools_list_response.tools)
+
+        # 4. Configure Gemini with low temperature (for reliable tool selection), safety rules, and tools
+        generation_config = types.GenerateContentConfig(
             temperature=0.2,
             system_instruction=(
                 "You are an operations assistant connected to springboot-demo-api via MCP. "
@@ -96,58 +111,117 @@ async def run_agent(
                 "to mutate state, and set confirm_write=True / confirm_delete=True only after "
                 "confirming the payload."
             ),
-            tools=[types.Tool(function_declarations=declarations)],
+            tools=[types.Tool(function_declarations=gemini_function_declarations)],
         )
-        contents: list[types.Content] = [
-            types.Content(role="user", parts=[types.Part.from_text(text=prompt)])
+
+        # Initialize the multi-turn conversation history with the user's prompt
+        conversation_history: list[types.Content] = [
+            types.Content(role="user", parts=[types.Part.from_text(text=user_prompt)])
         ]
-        for _ in range(max_turns):
-            response = await genai_client.aio.models.generate_content(
-                model=model, contents=contents, config=config
+
+        # 5. Agentic tool-calling loop: bounded by max_conversation_turns to prevent infinite loops
+        for _turn_index in range(max_conversation_turns):
+            model_response = await gemini_client.aio.models.generate_content(
+                model=gemini_model_name,
+                contents=conversation_history,
+                config=generation_config,
             )
-            candidate = response.candidates[0] if response.candidates else None
-            model_content = candidate.content if candidate else None
-            if model_content is None:
-                return response.text or ""
-            contents.append(model_content)
-            function_calls = [
-                part.function_call
-                for part in (model_content.parts or [])
-                if getattr(part, "function_call", None) is not None
+
+            # Safely extract the model's content from the first candidate
+            first_candidate = model_response.candidates[0] if model_response.candidates else None
+            model_message_content = first_candidate.content if first_candidate else None
+            if model_message_content is None:
+                return model_response.text or ""
+
+            # Record the model's reply in history so it retains context on the next turn
+            conversation_history.append(model_message_content)
+
+            # Collect every tool call requested by Gemini in this turn
+            requested_function_calls = [
+                content_part.function_call
+                for content_part in (model_message_content.parts or [])
+                if getattr(content_part, "function_call", None) is not None
             ]
-            if not function_calls:
-                return response.text or ""
-            response_parts: list[types.Part] = []
-            for call in function_calls:
-                args = dict(call.args or {})
-                if call.name in {"create_item", "delete_item"} and not auto_approve_mutations:
-                    if not _prompt_human_gate(call.name, args):
-                        response_parts.append(types.Part.from_function_response(
-                            name=call.name, response={"result": {"blocked": True, "reason": "Denied by human operator."}}
-                        ))
+
+            # Exit condition: if Gemini didn't request any tools, return its final text answer
+            if not requested_function_calls:
+                return model_response.text or ""
+
+            # 6. Execute each requested tool call and collect their responses
+            tool_response_parts: list[types.Part] = []
+            for function_call in requested_function_calls:
+                tool_arguments = dict(function_call.args or {})
+
+                # Human-in-the-loop safety gate: block state-changing tools unless approved
+                is_mutation_tool = function_call.name in {"create_item", "delete_item"}
+                if is_mutation_tool and not auto_approve_mutations:
+                    is_approved_by_user = prompt_human_approval_gate(
+                        function_call.name, tool_arguments
+                    )
+                    if not is_approved_by_user:
+                        tool_response_parts.append(
+                            types.Part.from_function_response(
+                                name=function_call.name,
+                                response={
+                                    "result": {
+                                        "blocked": True,
+                                        "reason": "Denied by human operator.",
+                                    }
+                                },
+                            )
+                        )
                         continue
-                if call.name == "create_item":
-                    args["confirm_write"] = True
-                elif call.name == "delete_item":
-                    args["confirm_delete"] = True
-                tool_result = await session.call_tool(call.name, arguments=args)
-                response_parts.append(types.Part.from_function_response(
-                    name=call.name, response={"result": _parse_tool_result(tool_result)}
-                ))
-            contents.append(types.Content(role="user", parts=response_parts))
-    return "Stopped after reaching max tool-calling turns."
+
+                # Force the server-side confirmation flag once approval is granted
+                if function_call.name == "create_item":
+                    tool_arguments["confirm_write"] = True
+                elif function_call.name == "delete_item":
+                    tool_arguments["confirm_delete"] = True
+
+                # Forward the tool execution request to the MCP server and parse the output
+                mcp_tool_result = await mcp_session.call_tool(
+                    function_call.name,
+                    arguments=tool_arguments,
+                )
+                tool_response_parts.append(
+                    types.Part.from_function_response(
+                        name=function_call.name,
+                        response={"result": parse_mcp_tool_result(mcp_tool_result)},
+                    )
+                )
+
+            # Append all tool results as a user turn so Gemini can reason over them next
+            conversation_history.append(types.Content(role="user", parts=tool_response_parts))
+
+        # 7. Fallback if the model keeps calling tools past the turn limit
+        return "Stopped after reaching max tool-calling turns."
 
 
 def main() -> None:
     """Parse CLI arguments and run the async Gemini + MCP agent loop."""
-    parser = argparse.ArgumentParser(description="Run Gemini tool-calling loop over springboot-demo-mcp")
-    parser.add_argument("prompt", help="Task prompt for the agent")
-    parser.add_argument("--server", default="server.py", help="Path to MCP server script")
-    parser.add_argument("--model", default=DEFAULT_MODEL, help="Gemini model name")
-    parser.add_argument("--api-url", default=DEFAULT_API_URL, help="Target Spring Boot base URL")
-    parser.add_argument("--auto-approve-mutations", action="store_true", help="Skip CLI confirmation")
-    args = parser.parse_args()
-    print(asyncio.run(run_agent(args.prompt, args.server, args.model, args.api_url, args.auto_approve_mutations)))
+    argument_parser = argparse.ArgumentParser(
+        description="Run Gemini tool-calling loop over springboot-demo-mcp"
+    )
+    argument_parser.add_argument("prompt", help="Task prompt for the agent")
+    argument_parser.add_argument("--server", default="server.py", help="Path to MCP server script")
+    argument_parser.add_argument("--model", default=DEFAULT_MODEL, help="Gemini model name")
+    argument_parser.add_argument("--api-url", default=DEFAULT_API_URL, help="Target Spring Boot base URL")
+    argument_parser.add_argument(
+        "--auto-approve-mutations", action="store_true", help="Skip CLI confirmation"
+    )
+    parsed_args = argument_parser.parse_args()
+
+    print(
+        asyncio.run(
+            run_agent(
+                user_prompt=parsed_args.prompt,
+                mcp_server_script_path=parsed_args.server,
+                gemini_model_name=parsed_args.model,
+                backend_api_base_url=parsed_args.api_url,
+                auto_approve_mutations=parsed_args.auto_approve_mutations,
+            )
+        )
+    )
 
 
 if __name__ == "__main__":
