@@ -18,13 +18,13 @@ End-to-end execution flow showing **which file and method runs first**, in order
 
 4. **Handshake & Tool Discovery**
    - run_agent() calls session.initialize() and session.list_tools().
-   - Calls gemini_mcp_client.py -> _build_declarations() to convert MCP tools to Gemini FunctionDeclaration schemas.
+   - Calls gemini_mcp_client.py -> build_gemini_function_declarations() to convert MCP tools to Gemini FunctionDeclaration schemas.
 
 5. **Gemini Tool-Calling Loop**
    - Sends prompt + history to Gemini (generate_content).
    - If Gemini returns text (no tool calls), run_agent() returns it and exits.
    - For create_item or delete_item (unless --auto-approve-mutations is set):
-     - gemini_mcp_client.py -> _prompt_human_gate() prompts [y/N] in the CLI.
+     - gemini_mcp_client.py -> prompt_human_approval_gate() prompts [y/N] in the CLI.
      - If approved, injects confirm_write=True / confirm_delete=True.
    - Calls session.call_tool(call.name, arguments=args).
 
@@ -32,7 +32,7 @@ End-to-end execution flow showing **which file and method runs first**, in order
    - Invokes check_health(), greet(), list_items(), create_item(), or delete_item().
    - _request() sends the async HTTP call via httpx (2 retries, 60s read timeout) to springboot-demo-api.
 
-7. **gemini_mcp_client.py -> _parse_tool_result()**
+7. **gemini_mcp_client.py -> parse_mcp_tool_result()**
    - Extracts text from the MCP result, parses JSON if possible, wraps it in FunctionResponse, and sends it back to Gemini for the final answer.
 
 ## B. Remote Deployment Flow (Render)
